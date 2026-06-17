@@ -129,7 +129,7 @@ impl FrameEncoder {
         buf.extend_from_slice(&frame.flags.to_be_bytes());
         buf.extend_from_slice(&(frame.payload.len() as u32).to_be_bytes());
         buf.extend_from_slice(&frame.sequence.to_be_bytes());
-        buf.extend_from_slice(&[0u8; 4]); // reserved
+        buf.extend_from_slice(&[0u8; 8]); // reserved
 
         // Payload
         buf.extend_from_slice(&frame.payload);
@@ -142,7 +142,9 @@ impl FrameEncoder {
         Ok(buf)
     }
 
-    pub fn encode_stream<'a>(frames: impl Iterator<Item = &'a Frame>) -> Result<Vec<u8>, ProtocolError> {
+    pub fn encode_stream<'a>(
+        frames: impl Iterator<Item = &'a Frame>,
+    ) -> Result<Vec<u8>, ProtocolError> {
         let mut buf = Vec::new();
         for frame in frames {
             buf.extend_from_slice(&Self::encode(frame)?);
@@ -181,7 +183,9 @@ impl FrameDecoder {
 
         // Read and validate magic
         let mut magic_bytes = [0u8; 4];
-        cursor.read_exact(&mut magic_bytes).map_err(|_| ProtocolError::InvalidMessage)?;
+        cursor
+            .read_exact(&mut magic_bytes)
+            .map_err(|_| ProtocolError::InvalidMessage)?;
         let magic = u32::from_be_bytes(magic_bytes);
         if magic != FRAME_MAGIC {
             self.buffer.clear();
@@ -190,7 +194,9 @@ impl FrameDecoder {
 
         // Read version
         let mut version_bytes = [0u8; 1];
-        cursor.read_exact(&mut version_bytes).map_err(|_| ProtocolError::InvalidMessage)?;
+        cursor
+            .read_exact(&mut version_bytes)
+            .map_err(|_| ProtocolError::InvalidMessage)?;
         let version = version_bytes[0];
         if version < MIN_COMPATIBLE_VERSION as u8 || version > PROTOCOL_VERSION as u8 {
             self.buffer.clear();
@@ -199,17 +205,23 @@ impl FrameDecoder {
 
         // Read message type
         let mut type_bytes = [0u8; 1];
-        cursor.read_exact(&mut type_bytes).map_err(|_| ProtocolError::InvalidMessage)?;
+        cursor
+            .read_exact(&mut type_bytes)
+            .map_err(|_| ProtocolError::InvalidMessage)?;
         let message_type = type_bytes[0];
 
         // Read flags
         let mut flags_bytes = [0u8; 2];
-        cursor.read_exact(&mut flags_bytes).map_err(|_| ProtocolError::InvalidMessage)?;
+        cursor
+            .read_exact(&mut flags_bytes)
+            .map_err(|_| ProtocolError::InvalidMessage)?;
         let flags = u16::from_be_bytes(flags_bytes);
 
         // Read payload length
         let mut len_bytes = [0u8; 4];
-        cursor.read_exact(&mut len_bytes).map_err(|_| ProtocolError::InvalidMessage)?;
+        cursor
+            .read_exact(&mut len_bytes)
+            .map_err(|_| ProtocolError::InvalidMessage)?;
         let payload_length = u32::from_be_bytes(len_bytes) as usize;
         if payload_length > FRAME_MAX_PAYLOAD_SIZE {
             self.buffer.clear();
@@ -218,12 +230,16 @@ impl FrameDecoder {
 
         // Read sequence number
         let mut seq_bytes = [0u8; 4];
-        cursor.read_exact(&mut seq_bytes).map_err(|_| ProtocolError::InvalidMessage)?;
+        cursor
+            .read_exact(&mut seq_bytes)
+            .map_err(|_| ProtocolError::InvalidMessage)?;
         let sequence = u32::from_be_bytes(seq_bytes);
 
         // Skip reserved bytes
-        let mut reserved = [0u8; 4];
-        cursor.read_exact(&mut reserved).map_err(|_| ProtocolError::InvalidMessage)?;
+        let mut reserved = [0u8; 8];
+        cursor
+            .read_exact(&mut reserved)
+            .map_err(|_| ProtocolError::InvalidMessage)?;
 
         // Check if we have the full frame
         let checksum_size = if flags & FLAG_CHECKSUMED != 0 { 4 } else { 0 };
@@ -332,8 +348,7 @@ mod tests {
     #[test]
     fn test_frame_encode_decode() {
         let payload = b"Hello, World!".to_vec();
-        let frame = Frame::new(0x01, payload.clone())
-            .with_checksum();
+        let frame = Frame::new(0x01, payload.clone()).with_checksum();
 
         let encoded = FrameEncoder::encode(&frame).unwrap();
 

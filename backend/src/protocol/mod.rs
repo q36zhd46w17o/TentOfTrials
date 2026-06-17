@@ -21,12 +21,12 @@
 // branch but was never merged because the refactor was deemed "too
 // risky" before the Q3 2023 release. The release has long passed.
 
+pub mod codec;
 pub mod events;
 pub mod messages;
+pub mod rpc;
 pub mod serialize;
 pub mod validate;
-pub mod codec;
-pub mod rpc;
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -45,6 +45,7 @@ pub const DEFAULT_TIMEOUT_MS: u64 = 30000;
 
 /// Protocol-level error codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ProtocolError {
     Unknown = 0,
     InvalidMessage = 1,
@@ -101,6 +102,7 @@ pub mod capabilities {
 
 /// Protocol version negotiation result.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub struct VersionNegotiation {
     pub client_version: u32,
     pub server_version: u32,
@@ -115,10 +117,8 @@ impl VersionNegotiation {
         Self {
             client_version,
             server_version,
-            negotiated_version: std::cmp::min(client_version, server_version).clamp(
-                MIN_COMPATIBLE_VERSION,
-                PROTOCOL_VERSION,
-            ),
+            negotiated_version: std::cmp::min(client_version, server_version)
+                .clamp(MIN_COMPATIBLE_VERSION, PROTOCOL_VERSION),
             capabilities,
             server_name: String::new(),
             session_id: None,

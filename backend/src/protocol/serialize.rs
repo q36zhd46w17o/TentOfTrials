@@ -45,6 +45,7 @@ use super::{ProtocolError, MAX_MESSAGE_SIZE};
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EncodingFormat {
     Json = 0,
     MessagePack = 1,
@@ -94,8 +95,10 @@ pub struct Serializer {
     format: EncodingFormat,
     pretty: bool,
     schema_registry_url: Option<String>,
-    custom_encoders: HashMap<String, Box<dyn Fn(&serde_json::Value) -> Result<Vec<u8>, String> + Send + Sync>>,
-    custom_decoders: HashMap<String, Box<dyn Fn(&[u8]) -> Result<serde_json::Value, String> + Send + Sync>>,
+    custom_encoders:
+        HashMap<String, Box<dyn Fn(&serde_json::Value) -> Result<Vec<u8>, String> + Send + Sync>>,
+    custom_decoders:
+        HashMap<String, Box<dyn Fn(&[u8]) -> Result<serde_json::Value, String> + Send + Sync>>,
 }
 
 impl Serializer {
@@ -139,24 +142,21 @@ impl Serializer {
         let bytes = match self.format {
             EncodingFormat::Json => {
                 if self.pretty {
-                    serde_json::to_vec_pretty(value)
-                        .map_err(|e| {
-                            log::error!("JSON serialization error: {}", e);
-                            ProtocolError::SerializationFailed
-                        })?
+                    serde_json::to_vec_pretty(value).map_err(|e| {
+                        log::error!("JSON serialization error: {}", e);
+                        ProtocolError::SerializationFailed
+                    })?
                 } else {
-                    serde_json::to_vec(value)
-                        .map_err(|e| {
-                            log::error!("JSON serialization error: {}", e);
-                            ProtocolError::SerializationFailed
-                        })?
+                    serde_json::to_vec(value).map_err(|e| {
+                        log::error!("JSON serialization error: {}", e);
+                        ProtocolError::SerializationFailed
+                    })?
                 }
             }
             _ => {
                 // For non-JSON formats, use JSON as fallback
                 // TODO: Implement MessagePack, CBOR, BSON, Avro, Protobuf encodings
-                serde_json::to_vec(value)
-                    .map_err(|_| ProtocolError::SerializationFailed)?
+                serde_json::to_vec(value).map_err(|_| ProtocolError::SerializationFailed)?
             }
         };
 
@@ -167,23 +167,22 @@ impl Serializer {
         Ok(bytes)
     }
 
-    pub fn deserialize<'de, T: Deserialize<'de>>(&self, bytes: &'de [u8]) -> Result<T, ProtocolError> {
+    pub fn deserialize<'de, T: Deserialize<'de>>(
+        &self,
+        bytes: &'de [u8],
+    ) -> Result<T, ProtocolError> {
         if bytes.len() > MAX_MESSAGE_SIZE {
             return Err(ProtocolError::MessageTooLarge);
         }
 
         match self.format {
-            EncodingFormat::Json => {
-                serde_json::from_slice(bytes)
-                    .map_err(|e| {
-                        log::error!("JSON deserialization error: {}", e);
-                        ProtocolError::DeserializationFailed
-                    })
-            }
+            EncodingFormat::Json => serde_json::from_slice(bytes).map_err(|e| {
+                log::error!("JSON deserialization error: {}", e);
+                ProtocolError::DeserializationFailed
+            }),
             _ => {
                 // Fallback to JSON for now
-                serde_json::from_slice(bytes)
-                    .map_err(|_| ProtocolError::DeserializationFailed)
+                serde_json::from_slice(bytes).map_err(|_| ProtocolError::DeserializationFailed)
             }
         }
     }
@@ -202,9 +201,7 @@ use std::sync::OnceLock;
 static DEFAULT_SERIALIZER: OnceLock<Serializer> = OnceLock::new();
 
 pub fn default_serializer() -> &'static Serializer {
-    DEFAULT_SERIALIZER.get_or_init(|| {
-        Serializer::new(EncodingFormat::Json)
-    })
+    DEFAULT_SERIALIZER.get_or_init(|| Serializer::new(EncodingFormat::Json))
 }
 
 // ---------------------------------------------------------------------------
@@ -213,32 +210,27 @@ pub fn default_serializer() -> &'static Serializer {
 
 /// Serialize a value to a JSON string.
 pub fn to_json_string<T: Serialize>(value: &T) -> Result<String, ProtocolError> {
-    serde_json::to_string(value)
-        .map_err(|_| ProtocolError::SerializationFailed)
+    serde_json::to_string(value).map_err(|_| ProtocolError::SerializationFailed)
 }
 
 /// Deserialize a value from a JSON string.
 pub fn from_json_str<'de, T: Deserialize<'de>>(s: &'de str) -> Result<T, ProtocolError> {
-    serde_json::from_str(s)
-        .map_err(|_| ProtocolError::DeserializationFailed)
+    serde_json::from_str(s).map_err(|_| ProtocolError::DeserializationFailed)
 }
 
 /// Serialize a value to pretty-printed JSON string.
 pub fn to_json_pretty<T: Serialize>(value: &T) -> Result<String, ProtocolError> {
-    serde_json::to_string_pretty(value)
-        .map_err(|_| ProtocolError::SerializationFailed)
+    serde_json::to_string_pretty(value).map_err(|_| ProtocolError::SerializationFailed)
 }
 
 /// Serialize a value to JSON bytes.
 pub fn to_json_vec<T: Serialize>(value: &T) -> Result<Vec<u8>, ProtocolError> {
-    serde_json::to_vec(value)
-        .map_err(|_| ProtocolError::SerializationFailed)
+    serde_json::to_vec(value).map_err(|_| ProtocolError::SerializationFailed)
 }
 
 /// Deserialize a value from JSON bytes.
 pub fn from_json_slice<'de, T: Deserialize<'de>>(bytes: &'de [u8]) -> Result<T, ProtocolError> {
-    serde_json::from_slice(bytes)
-        .map_err(|_| ProtocolError::DeserializationFailed)
+    serde_json::from_slice(bytes).map_err(|_| ProtocolError::DeserializationFailed)
 }
 
 // ---------------------------------------------------------------------------
@@ -283,22 +275,32 @@ impl SchemaValidator {
         }
     }
 
-    pub fn validate(&self, message_type: u16, version: u32, payload: &[u8]) -> Result<(), ProtocolError> {
+    pub fn validate(
+        &self,
+        message_type: u16,
+        version: u32,
+        payload: &[u8],
+    ) -> Result<(), ProtocolError> {
         let schema_key = (message_type, version);
-        let schema = self.schemas.get(&schema_key)
+        let schema = self
+            .schemas
+            .get(&schema_key)
             .ok_or(ProtocolError::SchemaMismatch)?;
 
-        let value: serde_json::Value = serde_json::from_slice(payload)
-            .map_err(|_| ProtocolError::DeserializationFailed)?;
+        let value: serde_json::Value =
+            serde_json::from_slice(payload).map_err(|_| ProtocolError::DeserializationFailed)?;
 
-        let obj = value.as_object()
-            .ok_or(ProtocolError::ValidationFailed)?;
+        let obj = value.as_object().ok_or(ProtocolError::ValidationFailed)?;
 
         // Check required fields
         for field_name in &schema.required_fields {
             if !obj.contains_key(field_name) {
-                log::warn!("Missing required field '{}' for message type 0x{:04X} v{}",
-                    field_name, message_type, version);
+                log::warn!(
+                    "Missing required field '{}' for message type 0x{:04X} v{}",
+                    field_name,
+                    message_type,
+                    version
+                );
                 return Err(ProtocolError::ValidationFailed);
             }
         }
@@ -370,10 +372,11 @@ impl SchemaValidator {
         version: u32,
         schema_json: &str,
     ) -> Result<(), String> {
-        let schema_value: serde_json::Value = serde_json::from_str(schema_json)
-            .map_err(|e| format!("Invalid schema JSON: {}", e))?;
+        let schema_value: serde_json::Value =
+            serde_json::from_str(schema_json).map_err(|e| format!("Invalid schema JSON: {}", e))?;
 
-        let schema_obj = schema_value.as_object()
+        let schema_obj = schema_value
+            .as_object()
             .ok_or("Schema must be a JSON object")?;
 
         let mut fields = Vec::new();
@@ -381,7 +384,8 @@ impl SchemaValidator {
 
         if let Some(properties) = schema_obj.get("properties").and_then(|v| v.as_object()) {
             for (field_name, field_schema) in properties {
-                let field_type = field_schema.get("type")
+                let field_type = field_schema
+                    .get("type")
                     .and_then(|v| v.as_str())
                     .unwrap_or("string")
                     .to_string();
@@ -410,7 +414,8 @@ impl SchemaValidator {
                     validations.push(FieldValidation::Pattern(pattern.to_string()));
                 }
                 if let Some(enum_values) = field_schema.get("enum").and_then(|v| v.as_array()) {
-                    let variants: Vec<String> = enum_values.iter()
+                    let variants: Vec<String> = enum_values
+                        .iter()
                         .filter_map(|v| v.as_str().map(String::from))
                         .collect();
                     if !variants.is_empty() {
@@ -446,7 +451,6 @@ pub fn is_valid_json(bytes: &[u8]) -> bool {
 
 /// Get the approximate size of a serialized value without allocating.
 pub fn serialized_size_estimate<T: Serialize>(value: &T) -> Result<usize, ProtocolError> {
-    let bytes = serde_json::to_vec(value)
-        .map_err(|_| ProtocolError::SerializationFailed)?;
+    let bytes = serde_json::to_vec(value).map_err(|_| ProtocolError::SerializationFailed)?;
     Ok(bytes.len())
 }
