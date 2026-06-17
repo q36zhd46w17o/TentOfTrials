@@ -49,6 +49,7 @@
 
 require 'json'
 require 'digest'
+require 'time'
 require 'eventmachine'
 require 'em-websocket-client'
 require 'redis'
@@ -65,14 +66,20 @@ V2_AUTHOR  = 'The v2 Fucking Team'
 # In v2, we put ALL of them in one place so it's EASIER to see how fucked we are.
 module Constants
   # WebSocket
-  WS_RECONNECT_BASE    = 1      # seconds. Starts at 1 because attempt=1.
-  WS_RECONNECT_MAX     = 120    # seconds. Two whole fucking minutes.
+  WS_RECONNECT_MIN     = 5      # seconds. First retry must not stampede.
+  WS_RECONNECT_MAX     = 300    # seconds. Five minutes.
   WS_PING_INTERVAL     = 30     # seconds. Keepalive.
   WS_PONG_TIMEOUT      = 10     # seconds. If they don't pong back, fuck 'em.
   WS_MAX_RECONNECTS    = nil     # nil = infinite. Because fuck it.
 
   # Redis
-  REDIS_CHANNEL_PREFIX = 'v2:market:'
+  REDIS_CHANNELS       = {
+    trade: 'market:trades',
+    order: 'market:orders',
+    ticker: 'market:ticker',
+  }.freeze
+  REDIS_RECONNECT_MIN  = 5
+  REDIS_RECONNECT_MAX  = 300
   REDIS_POOL_SIZE      = 10     # more than enough for our shitty throughput
   REDIS_TIMEOUT        = 5      # seconds
 
@@ -103,6 +110,263 @@ $logger.formatter = proc do |severity, datetime, _progname, msg|
 end
 
 $logger.info "v2 MarketStream service starting. Hold onto your butts."
+
+module ReconnectBackoff
+  module_function
+
+  def delay_for(attempt, min_delay:, max_delay:)
+    [[2 ** (attempt + 2), min_delay].max, max_delay].min
+  end
+end
+
+class RedisMarketBus
+  attr_reader :last_ping_ms
+
+  def initialize(logger:)
+    @logger = logger
+    @mutex = Mutex.new
+    @publisher = nil
+    @subscriber = nil
+    @subscriber_thread = nil
+    @connected = false
+    @last_ping_ms = 0
+    @reconnect_attempt = 0
+    @reconnect_scheduled = false
+  end
+
+  def start
+    connect!
+  end
+
+  def connected
+    @mutex.synchronize { @connected }
+  end
+
+  def health
+    @mutex.synchronize do
+      {
+        connected: @connected,
+        last_ping_ms: @last_ping_ms || 0,
+      }
+    end
+  end
+
+  def publish_market_data(data)
+    messages = data.is_a?(Array) ? data : [data]
+    messages.each { |message| publish_message(message) }
+  end
+
+  private
+
+  def connect!
+    close_connections
+
+    publisher = build_redis_connection
+    subscriber = build_redis_connection
+    ping_ms = measure_ping(publisher)
+
+    @mutex.synchronize do
+      @publisher = publisher
+      @subscriber = subscriber
+      @connected = true
+      @last_ping_ms = ping_ms
+      @reconnect_attempt = 0
+      @reconnect_scheduled = false
+    end
+
+    start_subscriber(subscriber)
+    @logger.info "Connected to Redis pub/sub (ping=#{ping_ms}ms)"
+  rescue StandardError => e
+    @logger.warn "Redis connection failed: #{e.class}: #{e.message}"
+    handle_disconnect(e)
+  end
+
+  def build_redis_connection
+    if ENV['REDIS_URL'] && !ENV['REDIS_URL'].empty?
+      Redis.new(url: ENV['REDIS_URL'], timeout: Constants::REDIS_TIMEOUT)
+    else
+      Redis.new(
+        host: ENV.fetch('REDIS_HOST', 'localhost'),
+        port: ENV.fetch('REDIS_PORT', '6379').to_i,
+        timeout: Constants::REDIS_TIMEOUT
+      )
+    end
+  end
+
+  def start_subscriber(subscriber)
+    @subscriber_thread = Thread.new do
+      Thread.current.abort_on_exception = false
+      subscriber.subscribe(*Constants::REDIS_CHANNELS.values) do |on|
+        on.subscribe do |channel, subscriptions|
+          @logger.info "Subscribed to Redis channel #{channel} (#{subscriptions} total)"
+        end
+        on.message do |channel, message|
+          @logger.debug "Redis pub/sub message on #{channel}: #{message.bytesize} bytes"
+        end
+      end
+    rescue StandardError => e
+      @logger.warn "Redis subscriber disconnected: #{e.class}: #{e.message}"
+      handle_disconnect(e)
+    end
+  end
+
+  def publish_message(message)
+    normalized = normalize_market_message(message)
+    channel = channel_for(normalized)
+    return unless channel
+
+    publisher = @mutex.synchronize { @publisher if @connected }
+    unless publisher
+      schedule_reconnect
+      return
+    end
+
+    publisher.publish(channel, JSON.generate(normalized))
+    ping_ms = measure_ping(publisher)
+    @mutex.synchronize { @last_ping_ms = ping_ms }
+  rescue StandardError => e
+    @logger.warn "Redis publish failed: #{e.class}: #{e.message}"
+    handle_disconnect(e)
+  end
+
+  def normalize_market_message(message)
+    raw = message.is_a?(Hash) ? stringify_hash(message) : { 'type' => 'tick', 'value' => message.to_s }
+    type = normalize_type(raw['type'])
+    normalized = raw.merge(
+      'type' => type,
+      'instrument' => raw['instrument'] || raw['symbol'] || raw['pair'],
+      'timestamp' => raw['timestamp'] || Time.now.utc.iso8601(3)
+    )
+
+    %w[price quantity size amount bid ask last].each do |key|
+      normalized[key] = numeric_value(normalized[key]) if normalized.key?(key)
+    end
+
+    normalized
+  end
+
+  def stringify_hash(hash)
+    hash.each_with_object({}) do |(key, value), memo|
+      memo[key.to_s] = normalize_value(value)
+    end
+  end
+
+  def normalize_value(value)
+    case value
+    when Hash
+      stringify_hash(value)
+    when Array
+      value.map { |entry| normalize_value(entry) }
+    else
+      value
+    end
+  end
+
+  def normalize_type(type)
+    case type.to_s
+    when 'trade', 'trades'
+      'trade'
+    when 'order', 'orders', 'order_book', 'orderbook'
+      'order'
+    when 'tick', 'ticker', 'quote'
+      'ticker'
+    else
+      type.to_s
+    end
+  end
+
+  def numeric_value(value)
+    return value if value.nil? || value.is_a?(Numeric)
+
+    Float(value)
+  rescue ArgumentError, TypeError
+    value
+  end
+
+  def channel_for(message)
+    case message['type']
+    when 'trade'
+      Constants::REDIS_CHANNELS[:trade]
+    when 'order'
+      Constants::REDIS_CHANNELS[:order]
+    when 'ticker'
+      Constants::REDIS_CHANNELS[:ticker]
+    end
+  end
+
+  def measure_ping(redis)
+    started_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    redis.ping
+    ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started_at) * 1000).round
+  end
+
+  def handle_disconnect(_error)
+    close_connections
+    schedule_reconnect
+  end
+
+  def schedule_reconnect
+    delay = nil
+    attempt = nil
+    @mutex.synchronize do
+      return if @reconnect_scheduled
+
+      attempt = @reconnect_attempt
+      delay = ReconnectBackoff.delay_for(
+        attempt,
+        min_delay: Constants::REDIS_RECONNECT_MIN,
+        max_delay: Constants::REDIS_RECONNECT_MAX
+      )
+      @reconnect_attempt += 1
+      @reconnect_scheduled = true
+    end
+
+    @logger.info "Reconnecting to Redis in #{delay}s (attempt #{attempt + 1})"
+    schedule_timer(delay) do
+      @mutex.synchronize { @reconnect_scheduled = false }
+      connect!
+    end
+  end
+
+  def schedule_timer(delay, &block)
+    if EM.reactor_running?
+      EM.add_timer(delay, &block)
+    else
+      Thread.new do
+        sleep(delay)
+        block.call
+      end
+    end
+  end
+
+  def close_connections
+    publisher = nil
+    subscriber = nil
+    subscriber_thread = nil
+
+    @mutex.synchronize do
+      publisher = @publisher
+      subscriber = @subscriber
+      subscriber_thread = @subscriber_thread
+      @publisher = nil
+      @subscriber = nil
+      @subscriber_thread = nil
+      @connected = false
+    end
+
+    [publisher, subscriber].compact.each do |connection|
+      begin
+        connection.close
+      rescue StandardError
+        nil
+      end
+    end
+
+    if subscriber_thread && subscriber_thread != Thread.current && subscriber_thread.alive?
+      subscriber_thread.kill
+    end
+  end
+end
 
 # ===─ Market Stream Client ==============================================================================
 
@@ -171,13 +435,15 @@ class MarketStreamClient < EM::Connection
   def process_message(msg)
     case msg[:type]
     when 'tick'
+      should_flush = false
       @buffer_mutex.synchronize do
         @buffer << msg
-        if @buffer.length >= 100 || (Time.now.to_f - @last_flush.to_f) >= Constants::BATCH_FLUSH_INTERVAL
-          flush_buffer
-        end
+        should_flush = @buffer.length >= 100 || (Time.now.to_f - @last_flush.to_f) >= Constants::BATCH_FLUSH_INTERVAL
       end
+      flush_buffer if should_flush
     when 'trade'
+      @on_tick&.call(msg) if @on_tick
+    when 'order', 'order_book', 'orderbook', 'ticker'
       @on_tick&.call(msg) if @on_tick
     when 'subscription_confirmed'
       $logger.info "Subscription confirmed for #{@instrument_ids.length} instruments"
@@ -198,13 +464,15 @@ class MarketStreamClient < EM::Connection
     # The ticket for this is V2-847. It's in the "Sprint Backlog" which means
     # it's prioritized but nobody's picked it up yet. Because everyone's busy
     # fixing the shit that v1 broke.
+    batch = nil
     @buffer_mutex.synchronize do
       return if @buffer.empty?
+
       batch = @buffer.dup
       @buffer.clear
       @last_flush = Time.now
-      Thread.new { @on_tick&.call(batch) }
     end
+    Thread.new { @on_tick&.call(batch) }
   end
 
   def send_json(obj)
@@ -216,10 +484,11 @@ class MarketStreamClient < EM::Connection
     # v2 reconnection: exponential backoff with max. We learned. We grew.
     return if Constants::WS_MAX_RECONNECTS && @reconnect_attempt >= Constants::WS_MAX_RECONNECTS
 
-    delay = [
-      Constants::WS_RECONNECT_BASE * (2 ** @reconnect_attempt),
-      Constants::WS_RECONNECT_MAX
-    ].min
+    delay = ReconnectBackoff.delay_for(
+      @reconnect_attempt,
+      min_delay: Constants::WS_RECONNECT_MIN,
+      max_delay: Constants::WS_RECONNECT_MAX
+    )
 
     @reconnect_attempt += 1
 
@@ -228,7 +497,10 @@ class MarketStreamClient < EM::Connection
 
     EM.add_timer(delay) do
       $logger.info "Attempting reconnection..."
-      reconnect(Constants::WS_HOST, Constants::WS_PORT)
+      reconnect(
+        ENV.fetch('EXCHANGE_HOST', 'localhost'),
+        ENV.fetch('EXCHANGE_PORT', '9000').to_i
+      )
     end
   end
 end
@@ -259,8 +531,14 @@ class MarketStreamAPI < Sinatra::Base
       build: V2_BUILD,
       uptime: (Time.now.utc - $start_time).to_i,
       connected: $client&.connected || false,
+      redis_connected: $redis_bus&.connected || false,
       subscriptions: $client&.instrument_ids&.length || 0,
     }.to_json
+  end
+
+  get '/health/redis' do
+    content_type :json
+    ($redis_bus&.health || { connected: false, last_ping_ms: 0 }).to_json
   end
 
   # Return recent ticks for an instrument
@@ -302,10 +580,13 @@ end
 
 $start_time = Time.now.utc
 $message_count = 0
+$redis_bus = nil
 
 def start_service
   EM.run do
     $logger.info "v2 EventMachine reactor started"
+    $redis_bus = RedisMarketBus.new(logger: $logger)
+    $redis_bus.start
 
     # Connect to exchange
     $client = EM.connect(
@@ -315,6 +596,7 @@ def start_service
       ENV.fetch('INSTRUMENTS', 'BTC/USD,ETH/USD').split(','),
       ->(data) {
         $message_count += data.is_a?(Array) ? data.length : 1
+        $redis_bus&.publish_market_data(data)
       },
       ->(error) {
         $logger.error "Market stream error: #{error.message}"
